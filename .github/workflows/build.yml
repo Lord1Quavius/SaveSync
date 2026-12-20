@@ -1,0 +1,28 @@
+# Builds savesync.nro on every push / manual run and uploads it as a downloadable artifact.
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Tools
+        run: dkp-pacman -Sy --noconfirm --needed switch-curl switch-zlib switch-mbedtls
+
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          cd homebrew
+          make -j"$(nproc)"
+          ls -l savesync.nro
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: savesync-nro
+          path: homebrew/savesync.nro
