@@ -12,7 +12,13 @@ jobs:
       image: devkitpro/devkita64:latest
     steps:
       - name: Tools
-        run: dkp-pacman -Sy --noconfirm --needed switch-curl switch-zlib switch-mbedtls
+        continue-on-error: true
+        run: |
+          for i in 1 2 3 4; do
+            dkp-pacman -Sy --noconfirm --needed switch-curl switch-zlib switch-mbedtls && exit 0
+            echo "retry $i"; sleep 30
+          done
+          exit 1
 
       - uses: actions/checkout@v4
 
