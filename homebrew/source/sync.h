@@ -22,6 +22,8 @@ typedef struct {
     size_t len;
     char sha[41];
     uint64_t mtime;
+    char *real;       // Skyrim : vrai nom du fichier (Steam Cloud, ou .sav0 côté Switch), sinon NULL
+    char *real2;      // Skyrim côté Switch : nom du .sav1 associé
 } SyncFile;
 
 #define SYNC_MAX_FILES 64
