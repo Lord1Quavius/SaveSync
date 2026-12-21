@@ -52,7 +52,7 @@ static bool validate(GameProfile *p, const char *file)
     else if (p->nmaps == 0)
         problem = "aucune ligne map valide";
     // Les étapes "transform" travaillent fichier par fichier ; les autres convertisseurs, non
-    bool per_file = p->converter == CONV_NONE || p->converter == CONV_TRANSFORM;
+    bool per_file = p->converter == CONV_NONE || p->converter == CONV_TRANSFORM || p->converter == CONV_SKYRIM;
     if (!problem && p->combine && !per_file)
         problem = "un convertisseur ne s'applique qu'a des saves d'un seul fichier (pas combine)";
     for (int i = 0; !problem && i < p->nmaps; i++)
@@ -128,6 +128,7 @@ static void load_file(const char *path)
         } else if (strcmp(key, "converter") == 0) {
             cur.converter = strcmp(value, "hollow_knight") == 0 ? CONV_HOLLOW_KNIGHT
                             : strcmp(value, "ori") == 0         ? CONV_ORI
+                            : strcmp(value, "skyrim") == 0      ? CONV_SKYRIM
                                                                 : CONV_NONE;
         } else if (strcmp(key, "combine") == 0) {
             cur.combine = strcmp(value, "yes") == 0;
