@@ -18,7 +18,7 @@
 // permet d'associer les fichiers des deux côtés.
 
 #define PATTERN_MAX_CAPS 4
-#define PATTERN_CAP_LEN 96
+#define PATTERN_CAP_LEN 160
 
 typedef struct {
     int ncaps;
