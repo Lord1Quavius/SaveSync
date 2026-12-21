@@ -23,6 +23,9 @@ typedef struct {
 // Sauvegardes d'un jeu, la plus récente d'abord. Retourne le nombre trouvé.
 int backups_list(const GameProfile *profile, BackupEntry *out, int max);
 
+// Supprime définitivement une sauvegarde de la carte SD (son dossier entier)
+bool backups_delete(const BackupEntry *backup);
+
 // Remet la save Switch telle qu'elle était dans la sauvegarde (toute la save : les fichiers
 // absents de la sauvegarde sont retirés). La save actuelle est d'abord sauvegardée elle aussi.
 bool backups_restore_switch(const GameProfile *profile, const SaveEntry *save, const BackupEntry *backup);
