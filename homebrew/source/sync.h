@@ -80,6 +80,11 @@ typedef enum { APPLY_TO_SWITCH, APPLY_TO_STEAM } SyncDirection;
 // Rien n'est jamais supprimé de Steam Cloud.
 bool sync_apply(SteamCM *cm, SyncPlan *plan, int index, SyncDirection dir);
 
+// Supprime la save (côté Switch, côté Steam Cloud, ou les deux). Les fichiers sont d'abord
+// sauvegardés sur la carte SD (restaurables depuis l'écran Sauvegardes). `cm` est requis
+// si del_st. Échec de sauvegarde = rien n'est supprimé.
+bool sync_delete(SteamCM *cm, SyncPlan *plan, int index, bool del_sw, bool del_st);
+
 // Fichier de la sauvegarde Steam qui associe chaque fichier sauvegardé à son nom cloud exact
 #define BACKUP_NAMES "names.txt"
 
