@@ -6,6 +6,7 @@
 #include <switch.h>
 
 #include "backups.h"
+#include "fsutil.h"
 #include "gfx.h"
 #include "i18n.h"
 #include "log.h"
@@ -52,11 +53,74 @@ typedef struct {
     SyncPlan *plan;  // alloué à la première analyse (un plan est gros : seulement les jeux ouverts)
     bool analyzed;  // analysé à l'ouverture du jeu, pas au lancement de l'appli
     bool plan_ok;
+    bool hidden;  // masqué par l'utilisateur (visible seulement si show_hidden)
     GfxImage icon, icon_small;
 } Game;
 
+// Interface bilingue pour les nouveaux textes
+#define L(en, fr) (i18n_language() == LANG_FR ? (fr) : (en))
+
+// Jeux masqués par l'utilisateur (identifiants de titre), mémorisés sur la carte SD
+#define HIDDEN_FILE "sdmc:/switch/savesync/hidden.txt"
+#define MAX_HIDDEN 256
+static u64 s_hidden[MAX_HIDDEN];
+static int s_nhidden;
+
+static void hidden_load(void)
+{
+    s_nhidden = 0;
+    FILE *f = fopen(HIDDEN_FILE, "r");
+    char line[64];
+    while (f && fgets(line, sizeof(line), f)) {
+        u64 id = strtoull(line, NULL, 16);
+        if (id && s_nhidden < MAX_HIDDEN)
+            s_hidden[s_nhidden++] = id;
+    }
+    if (f)
+        fclose(f);
+}
+
+static bool hidden_is(u64 id)
+{
+    for (int i = 0; i < s_nhidden; i++)
+        if (s_hidden[i] == id)
+            return true;
+    return false;
+}
+
+static void hidden_save(void)
+{
+    fsutil_mkdirs_for(HIDDEN_FILE);
+    FILE *f = fopen(HIDDEN_FILE, "w");
+    if (!f)
+        return;
+    for (int i = 0; i < s_nhidden; i++)
+        fprintf(f, "%016llX\n", (unsigned long long)s_hidden[i]);
+    fclose(f);
+}
+
+// Change l'état en mémoire ; hidden_save() écrit le fichier
+static void hidden_set(u64 id, bool hide)
+{
+    for (int i = 0; i < s_nhidden; i++)
+        if (s_hidden[i] == id) {
+            s_hidden[i] = s_hidden[--s_nhidden];
+            break;
+        }
+    if (hide && s_nhidden < MAX_HIDDEN)
+        s_hidden[s_nhidden++] = id;
+}
+
 typedef enum { SCR_LOGIN, SCR_GAMES, SCR_GAME, SCR_BACKUPS } Screen;
-typedef enum { DLG_NONE, DLG_CONFIRM_SYNC, DLG_CONFIRM_RESTORE, DLG_CONFIRM_LOGOUT, DLG_MESSAGE } DialogKind;
+typedef enum {
+    DLG_NONE,
+    DLG_CONFIRM_SYNC,
+    DLG_CONFIRM_RESTORE,
+    DLG_CONFIRM_LOGOUT,
+    DLG_MESSAGE,
+    DLG_HIDE_MENU,
+    DLG_CONFIRM_DELETE
+} DialogKind;
 
 #define MAX_BACKUPS 64
 
@@ -77,6 +141,7 @@ static struct {
     int sel_game, sel_item;
     int scroll_game, scroll_item;  // défilement de chaque liste, en pixels
     bool follow_sel;               // la liste défile pour garder la sélection visible
+    bool show_hidden;              // afficher aussi les jeux masqués
 
     // Sauvegardes du jeu ouvert
     BackupEntry backups[MAX_BACKUPS];
@@ -285,6 +350,7 @@ static u64 hint_button(const char *glyph)
     case 'B': return HidNpadButton_B;
     case 'X': return HidNpadButton_X;
     case 'Y': return HidNpadButton_Y;
+    case 'R': return HidNpadButton_R;
     case '+': return HidNpadButton_Plus;
     case '-': return HidNpadButton_Minus;
     }
@@ -348,15 +414,6 @@ static void draw_footer(const Hint *hints, int n)
 
 static void draw_header(const char *title, const char *subtitle, const GfxImage *icon)
 {
-    int x = MARGIN;
-    if (icon && icon->px) {
-        gfx_image(icon, x, (HEADER_H - icon->h) / 2);
-        x += icon->w + 20;
-    }
-    x += gfx_text(x, 26, 40, C_TEXT, title);
-    if (subtitle)
-        gfx_text(x + 20, 40, 22, C_SUB, subtitle);
-
     // Compte Steam et profil Switch, en haut à droite
     char who[128];
     if (s_app.logged_in)
@@ -364,6 +421,21 @@ static void draw_header(const char *title, const char *subtitle, const GfxImage 
     else
         snprintf(who, sizeof(who), tr(STR_WHO_SWITCH), s_app.nickname);
     int w = gfx_text_width(20, who);
+
+    // Le titre et le sous-titre ne dépassent jamais la place laissée par le compte à droite
+    int limit = SCREEN_W - MARGIN - w - (s_app.logged_in ? 30 : 0) - 24;
+    int x = MARGIN;
+    if (icon && icon->px) {
+        gfx_image(icon, x, (HEADER_H - icon->h) / 2);
+        x += icon->w + 20;
+    }
+    if (subtitle) {
+        // Sous-titre sur une deuxième ligne
+        gfx_text_fit(x, 10, 40, C_TEXT, title, limit - x);
+        gfx_text_fit(x, 58, 22, C_SUB, subtitle, limit - x);
+    } else {
+        gfx_text_fit(x, 26, 40, C_TEXT, title, limit - x);
+    }
     if (s_app.logged_in)
         gfx_circle(SCREEN_W - MARGIN - w - 18, 50, 6, C_GREEN);
     gfx_text(SCREEN_W - MARGIN - w, 38, 20, C_SUB, who);
@@ -485,7 +557,7 @@ static void draw_games(void)
         if (g->icon.px)
             gfx_image(&g->icon, MARGIN + 18, y + (row_h - ICON_BIG) / 2);
         int tx = MARGIN + 18 + ICON_BIG + 24;
-        gfx_text(tx, y + 24, 30, C_TEXT, g->profile->name);
+        gfx_text(tx, y + 24, 30, g->hidden ? C_SUB : C_TEXT, g->profile->name);
 
         char version[16] = "?", slots[48], sub[128];
         saves_game_version(g->profile->title_id, version, sizeof(version));
@@ -494,7 +566,12 @@ static void draw_games(void)
             snprintf(sub, sizeof(sub), "%s  ·  Switch v%s  ·  Steam %u", slots, version, g->profile->appid);
         else
             snprintf(sub, sizeof(sub), "Switch v%s  ·  Steam %u", version, g->profile->appid);
-        gfx_text(tx, y + 72, 20, C_SUB, sub);
+        if (g->hidden) {
+            char tmp[128];
+            snprintf(tmp, sizeof(tmp), "%s  ·  %s", L("Hidden", "Masqué"), sub);
+            snprintf(sub, sizeof(sub), "%s", tmp);
+        }
+        gfx_text(tx, y + 72, 20, g->hidden ? C_DIM : C_SUB, sub);
 
         char summary[128];
         Color color;
@@ -511,9 +588,9 @@ static void draw_games(void)
     gfx_reset_clip();
     draw_scrollbar(s_app.scroll_game, visible * stride, s_app.ngames * stride);
     Hint hints[] = {{"A", tr(STR_HINT_OPEN)},       {"X", tr(STR_HINT_REFRESH)},
-                    {"Y", tr(STR_HINT_LANGUAGE)},   {"-", tr(STR_HINT_SIGN_OUT)},
-                    {"+", tr(STR_HINT_QUIT)}};
-    draw_footer(hints, 5);
+                    {"Y", tr(STR_HINT_LANGUAGE)},   {"R", L("Hide…", "Masquer…")},
+                    {"-", tr(STR_HINT_SIGN_OUT)},   {"+", tr(STR_HINT_QUIT)}};
+    draw_footer(hints, 6);
 }
 
 // ------------------------------------------------------------------ détail d'un jeu
@@ -616,7 +693,7 @@ static void draw_game(void)
     if (g->analyzed && g->plan_ok && plan_of(g)->nitems > 0) {
         const SyncItem *it = &plan_of(g)->items[s_app.sel_item];
         gfx_text_fit(MARGIN, SCREEN_H - FOOTER_H - 40, 22, C_SUB, tr(it->reason), SCREEN_W - 2 * MARGIN);
-        Hint hints[6];
+        Hint hints[7];
         int n = 0;
         if (it->status == SYNC_TO_SWITCH)
             hints[n++] = (Hint){"A", tr(STR_HINT_COPY_TO_SWITCH)};
@@ -626,6 +703,7 @@ static void draw_game(void)
             hints[n++] = (Hint){"X", tr(STR_HINT_KEEP_SWITCH)};
         if (it->st.exists)
             hints[n++] = (Hint){"Y", tr(STR_HINT_KEEP_STEAM)};
+        hints[n++] = (Hint){"R", L("Delete", "Supprimer")};
         hints[n++] = (Hint){"-", tr(STR_HINT_BACKUPS)};
         hints[n++] = (Hint){"B", tr(STR_HINT_BACK)};
         draw_footer(hints, n);
@@ -819,6 +897,84 @@ static void draw_message(void)
     draw_hints(x + w - 40, y + h - BTN_H - 20, &hint, 1);
 }
 
+static void draw_hide_menu(void)
+{
+    int x, y, w = 1040, h = 400;
+    draw_dialog_box(w, h, &x, &y, HidNpadButton_B, 0);
+    gfx_text(x + 40, y + 32, 34, C_TEXT, L("Hide games", "Masquer des jeux"));
+    char line[256];
+    if (s_app.ngames > 0) {
+        const Game *g = &s_app.games[s_app.sel_game];
+        snprintf(line, sizeof(line), g->hidden ? L("A  Show %s in the list again", "A  Réafficher %s dans la liste")
+                                               : L("A  Hide %s from the list", "A  Masquer %s de la liste"),
+                 g->profile->name);
+        gfx_text_fit(x + 40, y + 92, 22, C_TEXT, line, w - 80);
+    }
+    gfx_text_fit(x + 40, y + 132, 22, C_TEXT,
+                 L("X  Hide every game that is not on your Steam account", "X  Masquer tous les jeux absents de ton compte Steam"),
+                 w - 80);
+    gfx_text_fit(x + 40, y + 172, 22, C_TEXT,
+                 s_app.show_hidden ? L("Y  Stop showing hidden games", "Y  Ne plus afficher les jeux masqués")
+                                   : L("Y  Show hidden games (to bring one back)", "Y  Afficher les jeux masqués (pour en remettre un)"),
+                 w - 80);
+    gfx_text_fit(x + 40, y + 224, 20, C_GREEN,
+                 L("Hiding only removes a game from this list. Saves are never touched.",
+                   "Masquer retire seulement le jeu de cette liste. Les saves ne sont pas touchées."),
+                 w - 80);
+    Hint hints[4];
+    int n = 0;
+    if (s_app.ngames > 0)
+        hints[n++] = (Hint){"A", s_app.games[s_app.sel_game].hidden ? L("Show game", "Réafficher") : L("Hide game", "Masquer")};
+    hints[n++] = (Hint){"X", L("Hide not on Steam", "Masquer hors Steam")};
+    hints[n++] = (Hint){"Y", s_app.show_hidden ? L("Stop showing", "Cacher les masqués") : L("Show hidden", "Voir les masqués")};
+    hints[n++] = (Hint){"B", tr(STR_HINT_CANCEL)};
+    draw_hints(x + w - 40, y + h - BTN_H - 20, hints, n);
+}
+
+static void draw_confirm_delete(void)
+{
+    Game *g = &s_app.games[s_app.sel_game];
+    const SyncItem *it = &plan_of(g)->items[s_app.sel_item];
+    int x, y, w = 1040, h = it->st.exists ? 440 : 400;
+    draw_dialog_box(w, h, &x, &y, HidNpadButton_B, 0);
+    gfx_text(x + 40, y + 32, 34, C_RED, L("Delete this save?", "Supprimer cette save ?"));
+    char line[256], slot[96];
+    item_label(it, slot, sizeof(slot));
+    snprintf(line, sizeof(line), "%s  ·  %s", g->profile->name, slot);
+    gfx_text_fit(x + 40, y + 84, 24, C_SUB, line, w - 80);
+
+    char a[96], b[96];
+    format_side(&it->sw, a, sizeof(a));
+    format_side(&it->st, b, sizeof(b));
+    gfx_text(x + 40, y + 140, 22, C_SUB, "Switch");
+    gfx_text_fit(x + 200, y + 140, 22, it->sw.exists ? C_TEXT : C_DIM, a, w - 240);
+    gfx_text(x + 40, y + 176, 22, C_SUB, "Steam");
+    gfx_text_fit(x + 200, y + 176, 22, it->st.exists ? C_TEXT : C_DIM, b, w - 240);
+
+    int ty = y + 230;
+    gfx_text_fit(x + 40, ty, 22, C_GREEN,
+                 L("A backup goes on the SD card first. You can restore it from Backups (-).",
+                   "Une sauvegarde est faite sur la carte SD avant. Restaurable depuis Sauvegardes (-)."),
+                 w - 80);
+    if (it->st.exists) {
+        ty += 34;
+        gfx_text_fit(x + 40, ty, 22, C_ORANGE,
+                     L("Deleting the Steam copy removes it from Steam Cloud, and Steam will remove it from your PC too.",
+                       "Supprimer la copie Steam la retire de Steam Cloud, et Steam la retirera aussi de ton PC."),
+                     w - 80);
+    }
+    Hint hints[4];
+    int n = 0;
+    if (it->sw.exists)
+        hints[n++] = (Hint){"A", L("Delete Switch", "Suppr. Switch")};
+    if (it->st.exists)
+        hints[n++] = (Hint){"Y", L("Delete Steam", "Suppr. Steam")};
+    if (it->sw.exists && it->st.exists)
+        hints[n++] = (Hint){"X", L("Delete both", "Suppr. les deux")};
+    hints[n++] = (Hint){"B", tr(STR_HINT_CANCEL)};
+    draw_hints(x + w - 40, y + h - BTN_H - 20, hints, n);
+}
+
 static void draw_confirm_logout(void)
 {
     int x, y, w = 760, h = 260;
@@ -848,6 +1004,8 @@ static void draw_screen(void)
     case DLG_CONFIRM_RESTORE: draw_confirm_restore(); break;
     case DLG_CONFIRM_LOGOUT: draw_confirm_logout(); break;
     case DLG_MESSAGE: draw_message(); break;
+    case DLG_HIDE_MENU: draw_hide_menu(); break;
+    case DLG_CONFIRM_DELETE: draw_confirm_delete(); break;
     case DLG_NONE: break;
     }
 }
@@ -928,6 +1086,7 @@ static void free_games(void)
 // Liste les jeux compatibles installés, sans réseau : l'analyse se fait à l'ouverture d'un jeu
 static void refresh_games(void)
 {
+    u64 keep = s_app.ngames > 0 ? s_app.games[s_app.sel_game].profile->title_id : 0;  // garde la sélection
     free_games();
     s_app.sel_game = s_app.sel_item = 0;
     s_app.scroll_game = s_app.scroll_item = 0;
@@ -937,8 +1096,14 @@ static void refresh_games(void)
         const GameProfile *p = profile_for_title(s_app.saves[i].application_id);
         if (!p)
             continue;
+        bool hidden = hidden_is(p->title_id);
+        if (hidden && !s_app.show_hidden)
+            continue;
+        if (keep && p->title_id == keep)
+            s_app.sel_game = s_app.ngames;
         Game *g = &s_app.games[s_app.ngames++];
         memset(g, 0, sizeof(*g));
+        g->hidden = hidden;
         g->profile = p;
         g->save = s_app.saves[i];
         const void *jpeg;
@@ -1042,6 +1207,91 @@ static void do_restore(void)
         show_message(tr(STR_MSG_FAIL_TITLE), tr(STR_MSG_FAIL_BODY), C_RED);
 }
 
+static void do_delete(bool del_sw, bool del_st)
+{
+    Game *g = &s_app.games[s_app.sel_game];
+    s_app.dialog = DLG_NONE;
+    SteamCM cm;
+    if (del_st && !connect_steam(&cm))
+        return;
+    render_busy(L("Deleting…", "Suppression…"));
+    bool ok = sync_delete(del_st ? &cm : NULL, g->plan, s_app.sel_item, del_sw, del_st);
+    if (del_st)
+        cm_close(&cm);
+    analyze_game(g);  // la liste des saves a changé
+    if (ok)
+        show_message(L("Save deleted", "Save supprimée"),
+                     L("A backup was saved on the SD card.\nOpen Backups (-) if you want it back.",
+                       "Une sauvegarde est sur la carte SD.\nOuvre Sauvegardes (-) pour la récupérer."),
+                     C_GREEN);
+    else
+        show_message(tr(STR_MSG_FAIL_TITLE), tr(STR_MSG_FAIL_BODY), C_RED);
+}
+
+// Masque tous les jeux que le compte Steam connecté ne possède pas
+static void hide_unowned(void)
+{
+    s_app.dialog = DLG_NONE;
+    SteamCM cm;
+    if (!connect_steam(&cm))
+        return;
+    render_busy(L("Checking your Steam library…", "Vérification de ta bibliothèque Steam…"));
+    int hid = 0, unknown = 0;
+    for (int i = 0; i < s_app.ngames; i++) {
+        const Game *g = &s_app.games[i];
+        if (g->hidden)
+            continue;
+        int owns = cloud_owns_app(&cm, g->profile->appid);
+        if (owns == 0) {
+            hidden_set(g->profile->title_id, true);
+            hid++;
+        } else if (owns < 0) {
+            unknown++;
+        }
+    }
+    cm_close(&cm);
+    hidden_save();
+    refresh_games();
+    char body[256];
+    snprintf(body, sizeof(body), L("%d game(s) hidden.\n%d could not be checked.\nShow hidden games (R, Y) to undo.",
+                                   "%d jeu(x) masqué(s).\n%d non vérifié(s).\nAffiche les masqués (R, Y) pour annuler."),
+             hid, unknown);
+    show_message(L("Games hidden", "Jeux masqués"), body, C_GREEN);
+}
+
+static void hide_menu_input(u64 down)
+{
+    if ((down & HidNpadButton_A) && s_app.ngames > 0) {
+        const Game *g = &s_app.games[s_app.sel_game];
+        hidden_set(g->profile->title_id, !g->hidden);
+        hidden_save();
+        s_app.dialog = DLG_NONE;
+        refresh_games();
+    } else if (down & HidNpadButton_X) {
+        hide_unowned();
+    } else if (down & HidNpadButton_Y) {
+        s_app.show_hidden = !s_app.show_hidden;
+        s_app.dialog = DLG_NONE;
+        refresh_games();
+    } else if (down & HidNpadButton_B) {
+        s_app.dialog = DLG_NONE;
+    }
+}
+
+static void delete_input(u64 down)
+{
+    const Game *g = &s_app.games[s_app.sel_game];
+    const SyncItem *it = &plan_of(g)->items[s_app.sel_item];
+    if ((down & HidNpadButton_A) && it->sw.exists)
+        do_delete(true, false);
+    else if ((down & HidNpadButton_Y) && it->st.exists)
+        do_delete(false, true);
+    else if ((down & HidNpadButton_X) && it->sw.exists && it->st.exists)
+        do_delete(true, true);
+    else if (down & HidNpadButton_B)
+        s_app.dialog = DLG_NONE;
+}
+
 static void start_qr_login(void)
 {
     render_busy(tr(STR_BUSY_QR));
@@ -1085,6 +1335,14 @@ static void poll_qr_login(void)
 
 static void handle_input(u64 down)
 {
+    if (s_app.dialog == DLG_HIDE_MENU) {
+        hide_menu_input(down);
+        return;
+    }
+    if (s_app.dialog == DLG_CONFIRM_DELETE) {
+        delete_input(down);
+        return;
+    }
     if (s_app.dialog != DLG_NONE) {
         if (s_app.dialog == DLG_CONFIRM_SYNC && (down & HidNpadButton_A))
             do_sync();
@@ -1126,6 +1384,8 @@ static void handle_input(u64 down)
         }
         if (down & HidNpadButton_X)
             refresh_games();
+        if (down & HidNpadButton_R)
+            s_app.dialog = DLG_HIDE_MENU;
         if (down & HidNpadButton_Minus)
             s_app.dialog = DLG_CONFIRM_LOGOUT;
         if (down & HidNpadButton_Y)
@@ -1152,6 +1412,10 @@ static void handle_input(u64 down)
         if ((down & HidNpadButton_AnyUp) && s_app.sel_item > 0)
             s_app.sel_item--;
         const SyncItem *it = &plan_of(g)->items[s_app.sel_item];
+        if (down & HidNpadButton_R) {
+            s_app.dialog = DLG_CONFIRM_DELETE;
+            break;
+        }
         if ((down & HidNpadButton_A) && (it->status == SYNC_TO_SWITCH || it->status == SYNC_TO_STEAM)) {
             s_app.dialog_dir = it->status == SYNC_TO_SWITCH ? APPLY_TO_SWITCH : APPLY_TO_STEAM;
             s_app.dialog = DLG_CONFIRM_SYNC;
@@ -1302,6 +1566,7 @@ bool ui_init(void)
     memset(&s_app, 0, sizeof(s_app));
     i18n_init();
     profiles_load();
+    hidden_load();
     if (!gfx_init())
         return false;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
