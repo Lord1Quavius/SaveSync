@@ -104,6 +104,7 @@ static SyncFile *add_file(SyncSide *side, const ProfileMap *map, const char *rel
 
 // Skyrim garde beaucoup de saves de plusieurs Mo : seules les plus récentes sont traitées
 #define SKY_KEEP 6
+#define SKY_SW_DIR "Saves/"  // dossier des saves dans la save Switch (le reste : Settings, AmiiboUsage)
 
 static char s_sky_virtual[MAX_SWITCH_FILES][SKY_CANON_MAX];  // nom canonique du .sav0 ("" = ignoré)
 static int s_sky_sav1[MAX_SWITCH_FILES];                      // index du .sav1 associé, ou -1
@@ -130,17 +131,19 @@ static void sky_prepare(int ncloud)
     for (int i = 0; i < s_nswitch_files; i++) {
         s_sky_virtual[i][0] = '\0';
         s_sky_sav1[i] = -1;
-        const char *name = s_switch_files[i];
-        size_t len = strlen(name);
-        if (len < 5 || strcmp(name + len - 5, ".sav0") != 0 || strchr(name, '/'))
+        const char *path = s_switch_files[i];
+        size_t len = strlen(path);
+        if (len < 5 || strcmp(path + len - 5, ".sav0") != 0 || strncmp(path, SKY_SW_DIR, 6) != 0 ||
+            strchr(path + 6, '/'))
             continue;
+        const char *name = path + 6;
         for (int j = 0; j < s_nswitch_files; j++) {
             size_t lj = strlen(s_switch_files[j]);
-            if (lj > 5 && strcmp(s_switch_files[j] + lj - 5, ".sav1") == 0 &&
-                strncmp(s_switch_files[j], name, 15) == 0)
+            if (lj > 11 && strcmp(s_switch_files[j] + lj - 5, ".sav1") == 0 &&
+                strncmp(s_switch_files[j], SKY_SW_DIR, 6) == 0 && strncmp(s_switch_files[j] + 6, name, 15) == 0)
                 s_sky_sav1[i] = j;
         }
-        if (sky_canon_from_switch(name, s_sky_sav1[i] >= 0 ? s_switch_files[s_sky_sav1[i]] : NULL, canon,
+        if (sky_canon_from_switch(name, s_sky_sav1[i] >= 0 ? s_switch_files[s_sky_sav1[i]] + 6 : NULL, canon,
                                   sizeof(canon))) {
             snprintf(s_sky_virtual[i], SKY_CANON_MAX, "%s", canon);
             if (n < (int)(sizeof(stamps) / sizeof(stamps[0])) && sky_canon_stamp(canon, stamps[n]))
@@ -190,9 +193,18 @@ static bool sky_switch_target(const SyncPlan *plan, const SyncItem *item, const 
 {
     char canon[SKY_CANON_MAX], loc[64], play[16];
     (void)plan;
-    return pattern_expand(df->map->sw, &item->match, df->rel, canon, sizeof(canon)) &&
-           sky_read_header(df->data, df->len, loc, sizeof(loc), play, sizeof(play)) &&
-           sky_switch_names(canon, loc, play, n0, n1, len);
+    char t0[FS_MAX_PATH], t1[FS_MAX_PATH];
+    t1[0] = '\0';
+    if (!pattern_expand(df->map->sw, &item->match, df->rel, canon, sizeof(canon)) ||
+        !sky_read_header(df->data, df->len, loc, sizeof(loc), play, sizeof(play)) ||
+        !sky_switch_names(canon, loc, play, t0, t1, sizeof(t0)))
+        return false;
+    snprintf(n0, len, SKY_SW_DIR "%s", t0);
+    if (t1[0])
+        snprintf(n1, len, SKY_SW_DIR "%s", t1);
+    else
+        n1[0] = '\0';
+    return true;
 }
 
 // Nom Steam Cloud à écrire : celui de la save Steam existante, sinon un nom PC fabriqué
