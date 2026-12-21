@@ -1011,3 +1011,173 @@ bool sync_apply(SteamCM *cm, SyncPlan *plan, int index, SyncDirection dir)
     sync_append_history(line);
     return true;
 }
+
+// ------------------------------------------------------------------ suppression
+
+// Sauvegarde des fichiers Steam actuels (même format que pour une synchro, restaurable)
+static bool backup_steam_files(const char *backup, const SyncItem *item)
+{
+    char name[FS_MAX_PATH], dst[FS_MAX_PATH];
+    for (int i = 0; i < item->st.nfiles; i++) {
+        const SyncFile *f = &item->st.files[i];
+        if (f->real)
+            snprintf(name, sizeof(name), "%s", f->real);
+        else if (!pattern_expand(f->map->steam, &item->match, f->rel, name, sizeof(name)))
+            return false;
+        for (char *p = name; *p; p++)
+            if (*p == '%' || *p == ':')
+                *p = '_';
+        int n = snprintf(dst, sizeof(dst), "%s/steam/", backup);
+        fsutil_copy_str(dst + n, sizeof(dst) - n, name);
+        if (!fsutil_write_verified(dst, f->data, f->len) ||
+            !backup_add_name(backup, dst + n, f->map, &item->match, f->rel, f->real))
+            return false;
+    }
+    return true;
+}
+
+static bool delete_from_steam(SteamCM *cm, SyncPlan *plan, SyncItem *item, const char *backup)
+{
+    uint32_t appid = plan->profile->appid;
+    if (!backup_steam_files(backup, item)) {
+        log_printf("Sauvegarde des fichiers Steam impossible : rien n'est supprime.\n");
+        return false;
+    }
+    static char names[SYNC_MAX_FILES][FS_MAX_PATH];
+    const char *list[SYNC_MAX_FILES];
+    int n = 0;
+    for (int i = 0; i < item->st.nfiles && n < SYNC_MAX_FILES; i++) {
+        const SyncFile *f = &item->st.files[i];
+        if (f->real)
+            snprintf(names[n], sizeof(names[n]), "%s", f->real);
+        else if (!pattern_expand(f->map->steam, &item->match, f->rel, names[n], sizeof(names[n])))
+            return false;
+        list[n] = names[n];
+        n++;
+    }
+    uint64_t batch;
+    if (!cloud_begin_batch(cm, appid, NULL, 0, list, n, &batch))
+        return false;
+    bool ok = true;
+    for (int i = 0; ok && i < n; i++)
+        ok = cloud_delete(cm, appid, batch, list[i]);
+    cloud_complete_batch(cm, appid, batch, ok);
+    if (!ok) {
+        log_printf("Suppression refusee par Steam.\n");
+        return false;
+    }
+    // Vérification : plus aucun de ces fichiers dans le cloud
+    int total = cloud_enumerate(cm, appid, s_cloud, MAX_CLOUD_FILES);
+    if (total < 0)
+        return false;
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < total; c++)
+            if (strcmp(s_cloud[c].filename, list[i]) == 0) {
+                log_printf("Verification apres suppression : fichier encore present dans le cloud.\n");
+                return false;
+            }
+    return true;
+}
+
+static bool delete_from_switch(SyncPlan *plan, SyncItem *item, const char *backup)
+{
+    Result rc = saves_mount(&plan->save, SAVE_DEVICE);
+    if (R_FAILED(rc)) {
+        log_printf("Save Switch inaccessible (0x%x). Le jeu est-il ouvert ?\n", rc);
+        return false;
+    }
+    char dst[FS_MAX_PATH];
+    snprintf(dst, sizeof(dst), "%s/switch", backup);
+    if (fsutil_copy_tree(SAVE_DEVICE ":/", dst) < 0) {
+        log_printf("Sauvegarde de la save Switch impossible : rien n'est supprime.\n");
+        saves_unmount(SAVE_DEVICE);
+        return false;
+    }
+    bool ok = true;
+    char rel[FS_MAX_PATH], path[DEV_PATH_MAX];
+    for (int i = 0; ok && i < item->sw.nfiles; i++) {
+        const SyncFile *f = &item->sw.files[i];
+        if (f->real) {
+            snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", f->real);
+            ok = remove(path) == 0;
+            if (ok && f->real2) {
+                snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", f->real2);
+                remove(path);
+            }
+        } else if (pattern_expand(f->map->sw, &item->match, f->rel, rel, sizeof(rel))) {
+            snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", rel);
+            ok = remove(path) == 0;
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        rc = fsdevCommitDevice(SAVE_DEVICE);
+        ok = R_SUCCEEDED(rc);
+        if (!ok)
+            log_printf("Commit de la save refuse (0x%x) : save inchangee.\n", rc);
+    }
+    saves_unmount(SAVE_DEVICE);
+    return ok;
+}
+
+// Oublie l'état de synchro d'une save supprimée : elle ne sera plus vue comme "disparue"
+static void drop_state(const GameProfile *profile, const char *key)
+{
+    char path[128];
+    snprintf(path, sizeof(path), STATE_DIR "/%u.txt", profile->appid);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+    char *content = NULL;
+    size_t content_len = 0, key_len = strlen(key);
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, key_len) == 0 && line[key_len] == '\t')
+            continue;
+        size_t n = strlen(line);
+        char *grown = realloc(content, content_len + n + 1);
+        if (!grown) {
+            free(content);
+            fclose(f);
+            return;
+        }
+        content = grown;
+        memcpy(content + content_len, line, n + 1);
+        content_len += n;
+    }
+    fclose(f);
+    f = fopen(path, "w");
+    if (f) {
+        if (content)
+            fputs(content, f);
+        fclose(f);
+    }
+    free(content);
+}
+
+bool sync_delete(SteamCM *cm, SyncPlan *plan, int index, bool del_sw, bool del_st)
+{
+    SyncItem *item = &plan->items[index];
+    del_sw = del_sw && item->sw.exists;
+    del_st = del_st && item->st.exists;
+    if ((!del_sw && !del_st) || (del_st && !cm))
+        return false;
+
+    char backup[128];
+    sync_backup_dir(plan->profile, backup, sizeof(backup));
+    bool ok = true;
+    if (del_st)
+        ok = delete_from_steam(cm, plan, item, backup);
+    if (ok && del_sw)
+        ok = delete_from_switch(plan, item, backup);
+
+    char line[512];
+    snprintf(line, sizeof(line), "%s / %s : suppression %s%s%s%s (backup: %s)", plan->profile->name, item->label,
+             del_sw ? "Switch" : "", del_sw && del_st ? " + " : "", del_st ? "Steam" : "", ok ? "" : " ECHEC",
+             backup);
+    sync_append_history(line);
+    if (ok)
+        drop_state(plan->profile, item->state_key);
+    return ok;
+}
