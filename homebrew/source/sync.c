@@ -10,6 +10,7 @@
 #include "fsutil.h"
 #include "log.h"
 #include "ori_convert.h"
+#include "skyrim_names.h"
 #include "sync.h"
 
 #define DATA_DIR "sdmc:/switch/savesync"
@@ -35,8 +36,11 @@ static void sha_hex(const void *data, size_t len, char out[41])
 
 static void free_side(SyncSide *side)
 {
-    for (int i = 0; i < side->nfiles; i++)
+    for (int i = 0; i < side->nfiles; i++) {
         free(side->files[i].data);
+        free(side->files[i].real);
+        free(side->files[i].real2);
+    }
     memset(side, 0, sizeof(*side));
 }
 
@@ -94,6 +98,119 @@ static SyncFile *add_file(SyncSide *side, const ProfileMap *map, const char *rel
     f->map = map;
     fsutil_copy_str(f->rel, sizeof(f->rel), rel);
     return f;
+}
+
+// ------------------------------------------------------------------ Skyrim : noms de fichiers
+
+// Skyrim garde beaucoup de saves de plusieurs Mo : seules les plus récentes sont traitées
+#define SKY_KEEP 6
+
+static char s_sky_virtual[MAX_SWITCH_FILES][SKY_CANON_MAX];  // nom canonique du .sav0 ("" = ignoré)
+static int s_sky_sav1[MAX_SWITCH_FILES];                      // index du .sav1 associé, ou -1
+static char s_sky_cutoff[15];                                 // date de la plus ancienne save traitée
+
+static const char *base_name(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static int compare_stamps_desc(const void *a, const void *b)
+{
+    return strcmp((const char *)b, (const char *)a);
+}
+
+// Nomme chaque save de la Switch (par son .sav0) et retient la date limite des plus récentes
+static void sky_prepare(int ncloud)
+{
+    static char stamps[MAX_CLOUD_FILES + MAX_SWITCH_FILES][15];
+    int n = 0;
+    char canon[SKY_CANON_MAX];
+
+    for (int i = 0; i < s_nswitch_files; i++) {
+        s_sky_virtual[i][0] = '\0';
+        s_sky_sav1[i] = -1;
+        const char *name = s_switch_files[i];
+        size_t len = strlen(name);
+        if (len < 5 || strcmp(name + len - 5, ".sav0") != 0 || strchr(name, '/'))
+            continue;
+        for (int j = 0; j < s_nswitch_files; j++) {
+            size_t lj = strlen(s_switch_files[j]);
+            if (lj > 5 && strcmp(s_switch_files[j] + lj - 5, ".sav1") == 0 &&
+                strncmp(s_switch_files[j], name, 15) == 0)
+                s_sky_sav1[i] = j;
+        }
+        if (sky_canon_from_switch(name, s_sky_sav1[i] >= 0 ? s_switch_files[s_sky_sav1[i]] : NULL, canon,
+                                  sizeof(canon))) {
+            snprintf(s_sky_virtual[i], SKY_CANON_MAX, "%s", canon);
+            if (n < (int)(sizeof(stamps) / sizeof(stamps[0])) && sky_canon_stamp(canon, stamps[n]))
+                n++;
+        }
+    }
+    for (int c = 0; c < ncloud; c++)
+        if (sky_canon_from_pc(base_name(s_cloud[c].filename), canon, sizeof(canon)) &&
+            n < (int)(sizeof(stamps) / sizeof(stamps[0])) && sky_canon_stamp(canon, stamps[n]))
+            n++;
+
+    qsort(stamps, n, 15, compare_stamps_desc);
+    int distinct = 0;
+    s_sky_cutoff[0] = '\0';
+    for (int i = 0; i < n; i++)
+        if (i == 0 || strcmp(stamps[i], stamps[i - 1]) != 0) {
+            distinct++;
+            if (distinct == SKY_KEEP) {
+                strcpy(s_sky_cutoff, stamps[i]);
+                break;
+            }
+        }
+}
+
+static bool sky_recent(const char *canon)
+{
+    char stamp[15];
+    return sky_canon_stamp(canon, stamp) && strcmp(stamp, s_sky_cutoff) >= 0;
+}
+
+// Chemin Steam Cloud d'un fichier, tel que les motifs le voient : le nom canonique remplace le
+// nom PC. NULL si ce n'est pas une save (ou si elle est trop ancienne).
+static const char *sky_cloud_text(int c, char *buf, size_t len)
+{
+    const char *fn = s_cloud[c].filename;
+    const char *base = base_name(fn);
+    char canon[SKY_CANON_MAX];
+    if (!sky_canon_from_pc(base, canon, sizeof(canon)) || !sky_recent(canon))
+        return NULL;
+    snprintf(buf, len, "%.*s%s", (int)(base - fn), fn, canon);
+    return buf;
+}
+
+// Noms Switch (.sav0 / .sav1) à écrire pour cette save, d'après son contenu
+static bool sky_switch_target(const SyncPlan *plan, const SyncItem *item, const SyncFile *df, char *n0, char *n1,
+                              size_t len)
+{
+    char canon[SKY_CANON_MAX], loc[64], play[16];
+    (void)plan;
+    return pattern_expand(df->map->sw, &item->match, df->rel, canon, sizeof(canon)) &&
+           sky_read_header(df->data, df->len, loc, sizeof(loc), play, sizeof(play)) &&
+           sky_switch_names(canon, loc, play, n0, n1, len);
+}
+
+// Nom Steam Cloud à écrire : celui de la save Steam existante, sinon un nom PC fabriqué
+static bool sky_cloud_target(const SyncItem *item, const SyncFile *df, char *out, size_t len)
+{
+    for (int i = 0; i < item->st.nfiles; i++)
+        if (item->st.files[i].real) {
+            snprintf(out, len, "%s", item->st.files[i].real);
+            return true;
+        }
+    char virt[FS_MAX_PATH], pc[SKY_CANON_MAX + 32];
+    if (!pattern_expand(df->map->steam, &item->match, df->rel, virt, sizeof(virt)))
+        return false;
+    const char *base = base_name(virt);
+    if (!sky_pc_name(base, pc, sizeof(pc)))
+        return false;
+    snprintf(out, len, "%.*s%s", (int)(base - virt), virt, pc);
+    return true;
 }
 
 // ------------------------------------------------------------------ état de la dernière synchro
@@ -300,7 +417,7 @@ static bool equivalent(const SyncPlan *plan, const SyncItem *item)
 {
     if (!item->sw.exists || !item->st.exists)
         return false;
-    if (plan->profile->converter == CONV_NONE)
+    if (plan->profile->converter == CONV_NONE || plan->profile->converter == CONV_SKYRIM)
         return strcmp(item->sw.sha, item->st.sha) == 0;
     if (plan->profile->converter == CONV_TRANSFORM)
         return transform_equivalent(plan, item);
@@ -393,6 +510,8 @@ static SyncItem *item_for(SyncPlan *plan, const ProfileMap *map, const PatternMa
         }
     if (!item->numbered)
         fsutil_copy_str(item->label, sizeof(item->label), m->ncaps ? m->caps[0] : map->sw);
+    if (plan->profile->converter == CONV_SKYRIM && m->ncaps)
+        sky_label(m->caps[0], item->label, sizeof(item->label));
     return item;
 }
 
@@ -401,6 +520,10 @@ static int compare_items(const void *a, const void *b)
     const SyncItem *x = a, *y = b;
     if (x->map != y->map)
         return x->map < y->map ? -1 : 1;
+    char sx[15], sy[15];
+    if (x->match.ncaps && y->match.ncaps && sky_canon_stamp(x->match.caps[0], sx) &&
+        sky_canon_stamp(y->match.caps[0], sy))
+        return strcmp(sy, sx);  // Skyrim : la plus récente d'abord
     if (x->numbered && y->numbered)
         return atoi(x->label) - atoi(y->label);
     return strcmp(x->label, y->label);
@@ -436,6 +559,9 @@ bool sync_build_plan(SteamCM *cm, const GameProfile *profile, const SaveEntry *s
     }
     s_nswitch_files = 0;
     scan_switch("");
+    bool sky = profile->converter == CONV_SKYRIM;
+    if (sky)
+        sky_prepare(ncloud);
 
     bool ok = true;
     PatternMatch m;
@@ -446,7 +572,9 @@ bool sync_build_plan(SteamCM *cm, const GameProfile *profile, const SaveEntry *s
         for (int c = 0; c < ncloud; c++) {
             SyncItem *item;
             SyncFile *f;
-            if (!pattern_match(map->steam, s_cloud[c].filename, &m) || !(item = item_for(plan, map, &m)) ||
+            char vtext[FS_MAX_PATH];
+            const char *text = sky ? sky_cloud_text(c, vtext, sizeof(vtext)) : s_cloud[c].filename;
+            if (!text || !pattern_match(map->steam, text, &m) || !(item = item_for(plan, map, &m)) ||
                 !(f = add_file(&item->st, map, m.rest)))
                 continue;
             if (!item->match.var[0])  // variable {…} telle qu'écrite dans le cloud
@@ -467,17 +595,24 @@ bool sync_build_plan(SteamCM *cm, const GameProfile *profile, const SaveEntry *s
             }
             snprintf(f->sha, sizeof(f->sha), "%s", s_cloud[c].sha);
             f->mtime = s_cloud[c].timestamp;
+            if (sky)
+                f->real = strdup(s_cloud[c].filename);
         }
 
         // Côté Switch : fichiers de la save correspondant au motif
         for (int i = 0; i < s_nswitch_files; i++) {
             SyncItem *item;
             SyncFile *f;
-            if (!pattern_match(map->sw, s_switch_files[i], &m) || !(item = item_for(plan, map, &m)) ||
-                !(f = add_file(&item->sw, map, m.rest)))
+            const char *text = sky ? s_sky_virtual[i] : s_switch_files[i];
+            if (!text[0] || (sky && !sky_recent(text)) || !pattern_match(map->sw, text, &m) ||
+                !(item = item_for(plan, map, &m)) || !(f = add_file(&item->sw, map, m.rest)))
                 continue;
-            if (!read_switch_file(s_switch_files[i], f))
+            if (!read_switch_file(s_switch_files[i], f)) {
                 item->sw.nfiles--;
+            } else if (sky) {
+                f->real = strdup(s_switch_files[i]);
+                f->real2 = s_sky_sav1[i] >= 0 ? strdup(s_switch_files[s_sky_sav1[i]]) : NULL;
+            }
         }
     }
     saves_unmount(SAVE_DEVICE);
@@ -627,7 +762,41 @@ static bool apply_to_switch(SyncPlan *plan, SyncItem *item, SyncSide *data, cons
     // 2. Écriture des fichiers, validée seulement par le commit
     bool ok = true;
     char rel[FS_MAX_PATH], path[DEV_PATH_MAX];
+    char sky0[FS_MAX_PATH], sky1[FS_MAX_PATH];
+    bool sky = plan->profile->converter == CONV_SKYRIM;
     for (int i = 0; ok && i < data->nfiles; i++) {
+        if (sky) {
+            // Skyrim : le .sav0 contient la save, le .sav1 (vide) complète le nom
+            sky1[0] = '\0';
+            ok = sky_switch_target(plan, item, &data->files[i], sky0, sky1, sizeof(sky0));
+            if (!ok) {
+                log_printf("Skyrim : en-tete de save illisible, rien n'est ecrit.\n");
+                break;
+            }
+            snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", sky0);
+            ok = fsutil_write_verified(path, data->files[i].data, data->files[i].len);
+            if (ok && sky1[0]) {
+                snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", sky1);
+                ok = fsutil_write_verified(path, "", 0);
+            }
+            // Ancien nom de la même save (le lieu ou le temps de jeu a changé) : retiré
+            for (int j = 0; ok && j < item->sw.nfiles; j++) {
+                const SyncFile *old = &item->sw.files[j];
+                if (old->real && strcmp(old->real, sky0) != 0) {
+                    snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", old->real);
+                    remove(path);
+                    if (old->real2 && strcmp(old->real2, sky1) != 0) {
+                        snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", old->real2);
+                        remove(path);
+                    }
+                }
+            }
+            free(data->files[i].real);
+            free(data->files[i].real2);
+            data->files[i].real = strdup(sky0);
+            data->files[i].real2 = sky1[0] ? strdup(sky1) : NULL;
+            continue;
+        }
         ok = pattern_expand(data->files[i].map->sw, &item->match, data->files[i].rel, rel, sizeof(rel));
         snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", rel);
         ok = ok && fsutil_write_verified(path, data->files[i].data, data->files[i].len);
@@ -660,6 +829,15 @@ static bool apply_to_switch(SyncPlan *plan, SyncItem *item, SyncSide *data, cons
     ok = R_SUCCEEDED(saves_mount(&plan->save, SAVE_DEVICE));
     for (int i = 0; ok && i < data->nfiles; i++) {
         SyncFile *f = add_file(&check, data->files[i].map, data->files[i].rel);
+        if (sky) {
+            ok = f && data->files[i].real && read_switch_file(data->files[i].real, f) &&
+                 strcmp(f->sha, data->files[i].sha) == 0;
+            if (ok) {
+                f->real = strdup(data->files[i].real);
+                f->real2 = data->files[i].real2 ? strdup(data->files[i].real2) : NULL;
+            }
+            continue;
+        }
         ok = f && pattern_expand(data->files[i].map->sw, &item->match, data->files[i].rel, rel, sizeof(rel)) &&
              read_switch_file(rel, f) && strcmp(f->sha, data->files[i].sha) == 0;
     }
@@ -679,10 +857,12 @@ static bool apply_to_switch(SyncPlan *plan, SyncItem *item, SyncSide *data, cons
 // Les noms des fichiers sauvegardés sont modifiés ('%' et ':' interdits sur la carte SD) :
 // le nom cloud exact de chacun est noté dans steam/names.txt, pour pouvoir le restaurer
 static bool backup_add_name(const char *backup, const char *file, const ProfileMap *map, const PatternMatch *match,
-                            const char *rel)
+                            const char *rel, const char *real)
 {
     char cloud[FS_MAX_PATH], path[160];
-    if (!pattern_expand(map->steam, match, rel, cloud, sizeof(cloud)))
+    if (real)
+        snprintf(cloud, sizeof(cloud), "%s", real);
+    else if (!pattern_expand(map->steam, match, rel, cloud, sizeof(cloud)))
         return false;
     snprintf(path, sizeof(path), "%s/steam/" BACKUP_NAMES, backup);
     FILE *f = fopen(path, "a");
@@ -700,14 +880,18 @@ static bool apply_to_steam(SteamCM *cm, SyncPlan *plan, SyncItem *item, SyncSide
     // 1. Sauvegarde des fichiers Steam actuels (déjà téléchargés et vérifiés pour le plan)
     for (int i = 0; i < item->st.nfiles; i++) {
         char dst[FS_MAX_PATH];
-        pattern_expand(item->st.files[i].map->steam, &item->match, item->st.files[i].rel, name, sizeof(name));
+        if (item->st.files[i].real)
+            snprintf(name, sizeof(name), "%s", item->st.files[i].real);
+        else
+            pattern_expand(item->st.files[i].map->steam, &item->match, item->st.files[i].rel, name, sizeof(name));
         for (char *p = name; *p; p++)
             if (*p == '%' || *p == ':')
                 *p = '_';
         int n = snprintf(dst, sizeof(dst), "%s/steam/", backup);
         fsutil_copy_str(dst + n, sizeof(dst) - n, name);
         if (!fsutil_write_verified(dst, item->st.files[i].data, item->st.files[i].len) ||
-            !backup_add_name(backup, dst + n, item->st.files[i].map, &item->match, item->st.files[i].rel)) {
+            !backup_add_name(backup, dst + n, item->st.files[i].map, &item->match, item->st.files[i].rel,
+                             item->st.files[i].real)) {
             log_printf("Sauvegarde du fichier Steam impossible : rien n'est envoye.\n");
             return false;
         }
@@ -717,11 +901,17 @@ static bool apply_to_steam(SteamCM *cm, SyncPlan *plan, SyncItem *item, SyncSide
     // 2. Envoi de tous les fichiers dans un seul lot
     static char names[SYNC_MAX_FILES][FS_MAX_PATH];
     const char *list[SYNC_MAX_FILES];
+    bool sky = plan->profile->converter == CONV_SKYRIM;
     for (int i = 0; i < data->nfiles; i++) {
-        if (!pattern_expand(data->files[i].map->steam, &item->match, data->files[i].rel, names[i],
-                            sizeof(names[i])))
+        if (sky ? !sky_cloud_target(item, &data->files[i], names[i], sizeof(names[i]))
+                : !pattern_expand(data->files[i].map->steam, &item->match, data->files[i].rel, names[i],
+                                  sizeof(names[i])))
             return false;
         list[i] = names[i];
+        if (sky) {
+            free(data->files[i].real);
+            data->files[i].real = strdup(names[i]);
+        }
     }
     uint64_t batch;
     if (!cloud_begin_batch(cm, appid, list, data->nfiles, NULL, 0, &batch))
@@ -759,6 +949,8 @@ static bool apply_to_steam(SteamCM *cm, SyncPlan *plan, SyncItem *item, SyncSide
         if (!replaced && data->nfiles < SYNC_MAX_FILES) {
             data->files[data->nfiles++] = item->st.files[i];  // le fichier change de propriétaire
             item->st.files[i].data = NULL;
+            item->st.files[i].real = NULL;
+            item->st.files[i].real2 = NULL;
         }
     }
     free_side(&item->st);
