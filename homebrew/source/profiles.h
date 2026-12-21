@@ -12,6 +12,7 @@ typedef enum {
     CONV_HOLLOW_KNIGHT,   // PC chiffré <-> Switch JSON en clair
     CONV_ORI,             // Ori DE : GUID d'objets renommés, fichier Switch de taille fixe
     CONV_TRANSFORM,       // étapes simples fichier par fichier (transform = ..., voir transform.h)
+    CONV_SKYRIM,          // Skyrim SE : même contenu, noms de fichiers différents (voir skyrim_names.h)
 } Converter;
 
 typedef enum {
