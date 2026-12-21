@@ -381,3 +381,15 @@ bool backups_restore_steam(SteamCM *cm, const GameProfile *profile, const Backup
     sync_append_history(line);
     return true;
 }
+
+bool backups_delete(const BackupEntry *backup)
+{
+    // Garde-fou : uniquement un dossier de sauvegarde de ce programme
+    if (strncmp(backup->path, BACKUP_ROOT "/", sizeof(BACKUP_ROOT)) != 0 || strstr(backup->path, ".."))
+        return false;
+    bool ok = remove_contents(backup->path) && rmdir(backup->path) == 0;
+    char line[300];
+    snprintf(line, sizeof(line), "sauvegarde %s supprimee%s", backup->stamp, ok ? "" : " : ECHEC");
+    sync_append_history(line);
+    return ok;
+}
