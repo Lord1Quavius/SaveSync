@@ -119,7 +119,8 @@ typedef enum {
     DLG_CONFIRM_LOGOUT,
     DLG_MESSAGE,
     DLG_HIDE_MENU,
-    DLG_CONFIRM_DELETE
+    DLG_CONFIRM_DELETE,
+    DLG_CONFIRM_DELETE_BACKUP
 } DialogKind;
 
 #define MAX_BACKUPS 64
@@ -778,8 +779,8 @@ static void draw_backups(void)
     draw_scrollbar(s_app.scroll_backup, visible * stride, s_app.nbackups * stride);
 
     if (s_app.nbackups > 0) {
-        Hint hints[] = {{"A", tr(STR_HINT_RESTORE)}, {"B", tr(STR_HINT_BACK)}};
-        draw_footer(hints, 2);
+        Hint hints[] = {{"A", tr(STR_HINT_RESTORE)}, {"R", L("Delete", "Supprimer")}, {"B", tr(STR_HINT_BACK)}};
+        draw_footer(hints, 3);
     } else {
         Hint hint = {"B", tr(STR_HINT_BACK)};
         draw_footer(&hint, 1);
@@ -975,6 +976,27 @@ static void draw_confirm_delete(void)
     draw_hints(x + w - 40, y + h - BTN_H - 20, hints, n);
 }
 
+static void draw_confirm_delete_backup(void)
+{
+    Game *g = &s_app.games[s_app.sel_game];
+    const BackupEntry *b = &s_app.backups[s_app.sel_backup];
+    int x, y, w = 1040, h = 340;
+    draw_dialog_box(w, h, &x, &y, HidNpadButton_B, 0);
+    gfx_text(x + 40, y + 32, 34, C_RED, L("Delete this backup?", "Supprimer cette sauvegarde ?"));
+    char date[64], line[160];
+    format_stamp(b->stamp, date, sizeof(date));
+    snprintf(line, sizeof(line), "%s  ·  %s", g->profile->name, date);
+    gfx_text_fit(x + 40, y + 84, 24, C_SUB, line, w - 80);
+    gfx_text_fit(x + 40, y + 140, 22, C_ORANGE,
+                 L("It is removed from the SD card for good. This cannot be undone.",
+                   "Elle est supprimée de la carte SD pour de bon. Impossible d'annuler."),
+                 w - 80);
+    gfx_text_fit(x + 40, y + 176, 22, C_SUB,
+                 L("Your current saves are not touched.", "Tes saves actuelles ne sont pas touchées."), w - 80);
+    Hint hints[] = {{"A", L("Delete backup", "Supprimer")}, {"B", tr(STR_HINT_CANCEL)}};
+    draw_hints(x + w - 40, y + h - BTN_H - 20, hints, 2);
+}
+
 static void draw_confirm_logout(void)
 {
     int x, y, w = 760, h = 260;
@@ -1006,6 +1028,7 @@ static void draw_screen(void)
     case DLG_MESSAGE: draw_message(); break;
     case DLG_HIDE_MENU: draw_hide_menu(); break;
     case DLG_CONFIRM_DELETE: draw_confirm_delete(); break;
+    case DLG_CONFIRM_DELETE_BACKUP: draw_confirm_delete_backup(); break;
     case DLG_NONE: break;
     }
 }
@@ -1292,6 +1315,20 @@ static void delete_input(u64 down)
         s_app.dialog = DLG_NONE;
 }
 
+static void do_delete_backup(void)
+{
+    Game *g = &s_app.games[s_app.sel_game];
+    const BackupEntry *b = &s_app.backups[s_app.sel_backup];
+    s_app.dialog = DLG_NONE;
+    render_busy(L("Deleting…", "Suppression…"));
+    bool ok = backups_delete(b);
+    s_app.nbackups = backups_list(g->profile, s_app.backups, MAX_BACKUPS);
+    if (s_app.sel_backup >= s_app.nbackups)
+        s_app.sel_backup = s_app.nbackups > 0 ? s_app.nbackups - 1 : 0;
+    if (!ok)
+        show_message(tr(STR_MSG_FAIL_TITLE), tr(STR_MSG_FAIL_BODY), C_RED);
+}
+
 static void start_qr_login(void)
 {
     render_busy(tr(STR_BUSY_QR));
@@ -1341,6 +1378,13 @@ static void handle_input(u64 down)
     }
     if (s_app.dialog == DLG_CONFIRM_DELETE) {
         delete_input(down);
+        return;
+    }
+    if (s_app.dialog == DLG_CONFIRM_DELETE_BACKUP) {
+        if (down & HidNpadButton_A)
+            do_delete_backup();
+        else if (down & HidNpadButton_B)
+            s_app.dialog = DLG_NONE;
         return;
     }
     if (s_app.dialog != DLG_NONE) {
@@ -1445,6 +1489,8 @@ static void handle_input(u64 down)
             s_app.sel_backup--;
         if ((down & HidNpadButton_A) && s_app.nbackups > 0)
             s_app.dialog = DLG_CONFIRM_RESTORE;
+        if ((down & HidNpadButton_R) && s_app.nbackups > 0)
+            s_app.dialog = DLG_CONFIRM_DELETE_BACKUP;
         break;
     }
     }
