@@ -198,13 +198,13 @@ static bool same_tree(const char *backup_dir)
 {
     static RelPath want[MAX_RESTORE_FILES], have[MAX_RESTORE_FILES];
     int nw = list_files(backup_dir, "", want, 0, MAX_RESTORE_FILES);
-    int nh = list_files(SAVE_DEVICE ":/", "", have, 0, MAX_RESTORE_FILES);
+    int nh = list_files(saves_root(), "", have, 0, MAX_RESTORE_FILES);
     if (nw != nh)
         return false;
     for (int i = 0; i < nw; i++) {
         char a[FS_MAX_PATH + 160], b[FS_MAX_PATH + 16];
         snprintf(a, sizeof(a), "%s/%s", backup_dir, want[i].rel);
-        snprintf(b, sizeof(b), SAVE_DEVICE ":/%s", want[i].rel);
+        snprintf(b, sizeof(b), "%s%s", saves_root(), want[i].rel);
         uint8_t *da, *db;
         size_t la, lb;
         if (!read_file(a, &da, &la))
@@ -234,16 +234,16 @@ bool backups_restore_switch(const GameProfile *profile, const SaveEntry *save, c
     char now[128], dst[160];
     sync_backup_dir(profile, now, sizeof(now));
     snprintf(dst, sizeof(dst), "%s/switch", now);
-    if (fsutil_copy_tree(SAVE_DEVICE ":/", dst) < 0) {
+    if (fsutil_copy_tree(saves_root(), dst) < 0) {
         log_printf("Sauvegarde de la save actuelle impossible : rien n'est ecrit.\n");
         saves_unmount(SAVE_DEVICE);
         return false;
     }
 
     // 2. Remplacement complet, validé seulement par le commit
-    bool ok = remove_contents(SAVE_DEVICE ":/") && fsutil_copy_tree(src, SAVE_DEVICE ":") >= 0;
+    bool ok = remove_contents(saves_root()) && fsutil_copy_tree(src, saves_root_noslash()) >= 0;
     if (ok) {
-        rc = fsdevCommitDevice(SAVE_DEVICE);
+        rc = saves_commit(SAVE_DEVICE);
         ok = R_SUCCEEDED(rc);
         if (!ok)
             log_printf("Commit de la save refuse (0x%x) : save inchangee.\n", rc);

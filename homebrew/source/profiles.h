@@ -41,6 +41,7 @@ typedef struct {
     Transform transform;  // étapes de CONV_TRANSFORM
     ProfileStatus status;
     bool verified;        // status == STATUS_VERIFIED
+    char sd_dir[PROFILE_PATH_LEN];  // dossier de la carte SD (sans "sdmc:/") : la save est faite de fichiers, pas de donnees de sauvegarde Switch
     bool combine;         // les lignes map de même numéro d'emplacement forment une seule save
     int nmaps;
     ProfileMap maps[PROFILE_MAX_MAPS];
@@ -51,3 +52,4 @@ typedef struct {
 void profiles_load(void);
 int profiles_count(void);
 const GameProfile *profile_for_title(uint64_t title_id);
+const GameProfile *profile_at(int index);

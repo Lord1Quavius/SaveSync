@@ -258,7 +258,7 @@ static void load_state(const GameProfile *profile, SyncItem *item)
 static bool read_switch_file(const char *rel_path, SyncFile *out)
 {
     char path[DEV_PATH_MAX];
-    snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", rel_path);
+    snprintf(path, sizeof(path), "%s%s", saves_root(), rel_path);
     FILE *f = fopen(path, "rb");
     if (!f)
         return false;
@@ -278,9 +278,8 @@ static bool read_switch_file(const char *rel_path, SyncFile *out)
     sha_hex(out->data, len, out->sha);
 
     // La date n'est pas toujours disponible dans une save Switch
-    FsFileSystem *fs = fsdevGetDeviceFileSystem(SAVE_DEVICE);
     char fs_path[DEV_PATH_MAX];
-    snprintf(fs_path, sizeof(fs_path), "/%s", rel_path);
+    FsFileSystem *fs = saves_file_fs(rel_path, fs_path, sizeof(fs_path));
     FsTimeStampRaw ts;
     if (fs && R_SUCCEEDED(fsFsGetFileTimeStampRaw(fs, fs_path, &ts)) && ts.is_valid)
         out->mtime = ts.modified;
@@ -291,7 +290,7 @@ static bool read_switch_file(const char *rel_path, SyncFile *out)
 static void scan_switch(const char *dir_rel)
 {
     char path[DEV_PATH_MAX];
-    snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", dir_rel);
+    snprintf(path, sizeof(path), "%s%s", saves_root(), dir_rel);
     DIR *dir = opendir(path);
     if (!dir)
         return;
@@ -299,7 +298,7 @@ static void scan_switch(const char *dir_rel)
     while ((ent = readdir(dir)) && s_nswitch_files < MAX_SWITCH_FILES) {
         char rel[DEV_PATH_MAX], full[DEV_PATH_MAX + 16];
         snprintf(rel, sizeof(rel), "%s%s%s", dir_rel, dir_rel[0] ? "/" : "", ent->d_name);
-        snprintf(full, sizeof(full), SAVE_DEVICE ":/%s", rel);
+        snprintf(full, sizeof(full), "%s%s", saves_root(), rel);
         struct stat st;
         if (stat(full, &st) != 0)
             continue;
@@ -763,7 +762,7 @@ static bool apply_to_switch(SyncPlan *plan, SyncItem *item, SyncSide *data, cons
     // 1. Sauvegarde de toute la save Switch actuelle
     char dst[FS_MAX_PATH];
     snprintf(dst, sizeof(dst), "%s/switch", backup);
-    int copied = fsutil_copy_tree(SAVE_DEVICE ":/", dst);
+    int copied = fsutil_copy_tree(saves_root(), dst);
     if (copied < 0) {
         log_printf("Sauvegarde de la save Switch impossible : rien n'est ecrit.\n");
         saves_unmount(SAVE_DEVICE);
@@ -785,20 +784,20 @@ static bool apply_to_switch(SyncPlan *plan, SyncItem *item, SyncSide *data, cons
                 log_printf("Skyrim : en-tete de save illisible, rien n'est ecrit.\n");
                 break;
             }
-            snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", sky0);
+            snprintf(path, sizeof(path), "%s%s", saves_root(), sky0);
             ok = fsutil_write_verified(path, data->files[i].data, data->files[i].len);
             if (ok && sky1[0]) {
-                snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", sky1);
+                snprintf(path, sizeof(path), "%s%s", saves_root(), sky1);
                 ok = fsutil_write_verified(path, "", 0);
             }
             // Ancien nom de la même save (le lieu ou le temps de jeu a changé) : retiré
             for (int j = 0; ok && j < item->sw.nfiles; j++) {
                 const SyncFile *old = &item->sw.files[j];
                 if (old->real && strcmp(old->real, sky0) != 0) {
-                    snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", old->real);
+                    snprintf(path, sizeof(path), "%s%s", saves_root(), old->real);
                     remove(path);
                     if (old->real2 && strcmp(old->real2, sky1) != 0) {
-                        snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", old->real2);
+                        snprintf(path, sizeof(path), "%s%s", saves_root(), old->real2);
                         remove(path);
                     }
                 }
@@ -810,7 +809,7 @@ static bool apply_to_switch(SyncPlan *plan, SyncItem *item, SyncSide *data, cons
             continue;
         }
         ok = pattern_expand(data->files[i].map->sw, &item->match, data->files[i].rel, rel, sizeof(rel));
-        snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", rel);
+        snprintf(path, sizeof(path), "%s%s", saves_root(), rel);
         ok = ok && fsutil_write_verified(path, data->files[i].data, data->files[i].len);
     }
     // Pour un dossier : les fichiers qui n'existent plus côté source sont retirés (ils sont sauvegardés)
@@ -820,12 +819,12 @@ static bool apply_to_switch(SyncPlan *plan, SyncItem *item, SyncSide *data, cons
             kept = same_file(&item->sw.files[i], &data->files[j]);
         if (!kept &&
             pattern_expand(item->sw.files[i].map->sw, &item->match, item->sw.files[i].rel, rel, sizeof(rel))) {
-            snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", rel);
+            snprintf(path, sizeof(path), "%s%s", saves_root(), rel);
             remove(path);
         }
     }
     if (ok) {
-        rc = fsdevCommitDevice(SAVE_DEVICE);
+        rc = saves_commit(SAVE_DEVICE);
         ok = R_SUCCEEDED(rc);
         if (!ok)
             log_printf("Commit de la save refuse (0x%x) : save inchangee.\n", rc);
@@ -1088,7 +1087,7 @@ static bool delete_from_switch(SyncPlan *plan, SyncItem *item, const char *backu
     }
     char dst[FS_MAX_PATH];
     snprintf(dst, sizeof(dst), "%s/switch", backup);
-    if (fsutil_copy_tree(SAVE_DEVICE ":/", dst) < 0) {
+    if (fsutil_copy_tree(saves_root(), dst) < 0) {
         log_printf("Sauvegarde de la save Switch impossible : rien n'est supprime.\n");
         saves_unmount(SAVE_DEVICE);
         return false;
@@ -1098,21 +1097,21 @@ static bool delete_from_switch(SyncPlan *plan, SyncItem *item, const char *backu
     for (int i = 0; ok && i < item->sw.nfiles; i++) {
         const SyncFile *f = &item->sw.files[i];
         if (f->real) {
-            snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", f->real);
+            snprintf(path, sizeof(path), "%s%s", saves_root(), f->real);
             ok = remove(path) == 0;
             if (ok && f->real2) {
-                snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", f->real2);
+                snprintf(path, sizeof(path), "%s%s", saves_root(), f->real2);
                 remove(path);
             }
         } else if (pattern_expand(f->map->sw, &item->match, f->rel, rel, sizeof(rel))) {
-            snprintf(path, sizeof(path), SAVE_DEVICE ":/%s", rel);
+            snprintf(path, sizeof(path), "%s%s", saves_root(), rel);
             ok = remove(path) == 0;
         } else {
             ok = false;
         }
     }
     if (ok) {
-        rc = fsdevCommitDevice(SAVE_DEVICE);
+        rc = saves_commit(SAVE_DEVICE);
         ok = R_SUCCEEDED(rc);
         if (!ok)
             log_printf("Commit de la save refuse (0x%x) : save inchangee.\n", rc);
