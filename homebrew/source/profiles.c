@@ -116,6 +116,8 @@ static void load_file(const char *path)
 
         if (strcmp(key, "switch") == 0) {
             cur.title_id = strtoull(value, NULL, 16);
+        } else if (strcmp(key, "sd_dir") == 0) {
+            snprintf(cur.sd_dir, sizeof(cur.sd_dir), "%s", value);
         } else if (strcmp(key, "steam") == 0) {
             cur.appid = strtoul(value, NULL, 10);
         } else if (strcmp(key, "transform") == 0) {
@@ -173,4 +175,9 @@ const GameProfile *profile_for_title(uint64_t title_id)
         if (s_profiles[i].title_id == title_id)
             return &s_profiles[i];
     return NULL;
+}
+
+const GameProfile *profile_at(int index)
+{
+    return index >= 0 && index < s_count ? &s_profiles[index] : NULL;
 }
